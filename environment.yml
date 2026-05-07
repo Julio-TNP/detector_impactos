@@ -1,0 +1,17 @@
+name: impactos
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy
+  - matplotlib
+  - scipy
+  - pandas
+  - jupyter
+  - pip
+  - pip:
+      - pyvisa
+      - pyvisa-py
+      - pyusb
+      - zeroconf
+      - psutil

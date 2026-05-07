@@ -1,0 +1,71 @@
+@'
+# ============================
+# Datos (no se versionan)
+# ============================
+data/*
+!data/.gitkeep
+
+# ============================
+# Python
+# ============================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Entornos virtuales
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Pytest / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ============================
+# Sphinx
+# ============================
+docs/_build/
+
+# ============================
+# IDEs
+# ============================
+.vscode/
+.idea/
+*.swp
+
+# ============================
+# Windows
+# ============================
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+
+# ============================
+# OneDrive
+# ============================
+*.tmp
+~$*
+'@ | Out-File -FilePath .gitignore -Encoding utf8
