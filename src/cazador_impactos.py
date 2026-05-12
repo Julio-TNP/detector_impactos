@@ -11,6 +11,12 @@ Dos modos de detección:
     línea base. Detecta cambios MUY sutiles (plástico, dedo, etc.) que
     el trigger hardware no ve.
 
+Optimizaciones de tiempo de ciclo:
+  - Preámbulo cacheado (no se relee en cada captura)
+  - :SINGLE sin sleep extra (es síncrono)
+  - Rearmado ANTES de pintar/guardar (modo HARDWARE)
+  - Polling sin delay artificial (la latencia VISA ya espacia naturalmente)
+
 Uso:
     python cazador_impactos.py
 
@@ -45,7 +51,7 @@ TRIG_COUPLING   = "LFR"      # DC, AC, LFR, HFR  → LFR rechaza < 50-75 kHz/baj
 
 # --- Detección software (solo modo SOFTWARE) ---
 N_BASELINE          = 10     # nº de tramas iniciales para calcular línea base
-UMBRAL_SIGMA        = 4.0    # un cambio > N sigmas sobre el ruido base = evento
+UMBRAL_SIGMA        = 6.0   # un cambio > N sigmas sobre el ruido base = evento
 COOLDOWN_S          = 0.5    # tiempo mínimo entre eventos (evita re-detecciones)
 ADAPTACION_BASELINE = 0.02   # tasa de adaptación lenta de la línea base (0=fija, 1=instantánea)
 
@@ -61,7 +67,9 @@ METRICA_DETECCION       = "PICO"         # "RMS" | "PICO"  –  pico es mucho m�
 # --- Filtrado software (para visualización limpia) ---
 APLICAR_FILTRO    = True
 F_CORTE_PASO_ALTO = 200
+F_CORTE_PASO_BAJO = 1500    # Hz — elimina ruido de alta frecuencia por encima de la señal útil
 ORDEN_PASO_ALTO   = 4
+ORDEN_PASO_BAJO   = 4
 NOTCH_FRECS_HZ    = (50, 100, 150, 200)
 NOTCH_Q           = 30
 
@@ -69,13 +77,22 @@ NOTCH_Q           = 30
 GUARDAR_EVENTOS = True
 DIR_SALIDA = "eventos_capturados"
 
-# --- Polling del trigger ---
-INTERVALO_POLLING_S = 0.05   # cada cuánto preguntar "¿has disparado?"
+# --- Polling del trigger (modo HARDWARE) ---
+INTERVALO_POLLING_S = 0.01   # cada cuánto preguntar "¿has disparado?"
+                             # bajado de 0.05 a 0.01 — la query VISA ya espacia naturalmente
+
+# --- Métricas de rendimiento ---
+MOSTRAR_TIEMPO_CICLO = True  # imprime ms de cada ciclo en consola
 # -----------------------------------------------------------------
 
 
 # Caché de filtros
-_filtros_cache = {"fs": None, "sos_hp": None, "iir_notches": []}
+_filtros_cache = {"fs": None, "sos_hp": None, "sos_lp": None, "iir_notches": []}
+
+# Caché del preámbulo del waveform.
+# Solo se relee si cambia el número de puntos (= base de tiempo o memoria modificada).
+_pre_cache = {"xinc": None, "xorig": None, "yinc": None, "yorig": None,
+              "yref": None, "n_pts": None}
 
 
 def sustraer_interferencia(voltaje, tiempo):
@@ -106,24 +123,32 @@ def diseñar_filtros(fs):
                                btype="highpass", fs=fs, output="sos")
     else:
         sos_hp = None
+    if F_CORTE_PASO_BAJO < nyquist * 0.95:
+        sos_lp = signal.butter(ORDEN_PASO_BAJO, F_CORTE_PASO_BAJO,
+                               btype="lowpass", fs=fs, output="sos")
+    else:
+        sos_lp = None
     iir_notches = []
     for f0 in NOTCH_FRECS_HZ:
         if f0 < nyquist * 0.95:
             b, a = signal.iirnotch(f0, Q=NOTCH_Q, fs=fs)
             iir_notches.append((b, a))
-    _filtros_cache.update({"fs": fs, "sos_hp": sos_hp, "iir_notches": iir_notches})
+    _filtros_cache.update({"fs": fs, "sos_hp": sos_hp, "sos_lp": sos_lp, "iir_notches": iir_notches})
     print(f"  [filtros] fs={fs/1e3:.1f} kSa/s, "
           f"HPF={'sí' if sos_hp is not None else 'no'}, "
+          f"LPF={'sí' if sos_lp is not None else 'no'}, "
           f"notches={len(iir_notches)}")
 
 
 def aplicar_filtro(voltaje, fs):
     diseñar_filtros(fs)
-    if len(voltaje) < 3 * ORDEN_PASO_ALTO * 2:
+    if len(voltaje) < 3 * max(ORDEN_PASO_ALTO, ORDEN_PASO_BAJO) * 2:
         return voltaje
     v = voltaje.astype(np.float64)
     if _filtros_cache["sos_hp"] is not None:
         v = signal.sosfiltfilt(_filtros_cache["sos_hp"], v)
+    if _filtros_cache["sos_lp"] is not None:
+        v = signal.sosfiltfilt(_filtros_cache["sos_lp"], v)
     for b, a in _filtros_cache["iir_notches"]:
         v = signal.filtfilt(b, a, v)
     return v.astype(np.float32)
@@ -167,11 +192,27 @@ def conectar_y_armar():
     return scope
 
 
+def cachear_preambulo(scope):
+    """
+    Lee el preámbulo y lo guarda en caché.
+    Se llama una vez al inicio y, automáticamente, si detectamos cambio
+    en el número de puntos (= cambio de base de tiempo / memoria).
+    """
+    pre = scope.query(":WAV:PRE?").strip().split(",")
+    _pre_cache["n_pts"] = int(pre[2])
+    _pre_cache["xinc"]  = float(pre[4])
+    _pre_cache["xorig"] = float(pre[5])
+    _pre_cache["yinc"]  = float(pre[7])
+    _pre_cache["yorig"] = float(pre[8])
+    _pre_cache["yref"]  = float(pre[9])
+
+
 def armar_single(scope):
-    """Pone el oscilo en modo SINGLE: capturará el próximo evento y se quedará."""
+    """
+    Pone el oscilo en modo SINGLE: capturará el próximo evento y se quedará.
+    NOTA: ya no hacemos sleep extra; :SINGLE es síncrono en VISA.
+    """
     scope.write(":SINGLE")
-    # Pequeña espera para que el oscilo procese el comando
-    time.sleep(0.05)
 
 
 def estado_trigger(scope):
@@ -179,29 +220,31 @@ def estado_trigger(scope):
     return scope.query(":TRIG:STAT?").strip()
 
 
-def leer_preambulo(scope):
-    pre = scope.query(":WAV:PRE?").strip().split(",")
-    xinc  = float(pre[4])
-    xorig = float(pre[5])
-    yinc  = float(pre[7])
-    yorig = float(pre[8])
-    yref  = float(pre[9])
-    return xinc, xorig, yinc, yorig, yref
-
-
 def leer_waveform(scope):
-    xinc, xorig, yinc, yorig, yref = leer_preambulo(scope)
+    """
+    Versión optimizada: usa el preámbulo cacheado.
+    Si detectamos que ha cambiado el número de puntos (porque tocaste la
+    base de tiempo del oscilo), recacheamos automáticamente.
+    """
     raw = scope.query_binary_values(":WAV:DATA?", datatype="B", container=np.array)
-    voltaje = (raw.astype(np.float32) - yref - yorig) * yinc
-    tiempo = np.arange(len(voltaje), dtype=np.float32) * xinc + xorig
-    fs = 1.0 / xinc
+
+    # Detección automática de cambio de configuración del oscilo
+    if _pre_cache["n_pts"] is None or len(raw) != _pre_cache["n_pts"]:
+        cachear_preambulo(scope)
+
+    voltaje = (raw.astype(np.float32) - _pre_cache["yref"] - _pre_cache["yorig"]) \
+              * _pre_cache["yinc"]
+    tiempo = np.arange(len(voltaje), dtype=np.float32) * _pre_cache["xinc"] \
+             + _pre_cache["xorig"]
+    fs = 1.0 / _pre_cache["xinc"]
     return tiempo, voltaje, fs
 
 
 def guardar_evento(t, v_cruda, v_filt, n_evento, dir_salida):
     """Guarda el evento como CSV en el directorio."""
     Path(dir_salida).mkdir(exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    # Timestamp con milisegundos para no colisionar si caen 2 eventos en el mismo segundo
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
     nombre = f"{dir_salida}/evento_{n_evento:04d}_{timestamp}.csv"
     with open(nombre, "w", newline="") as f:
         w = csv.writer(f)
@@ -213,6 +256,10 @@ def guardar_evento(t, v_cruda, v_filt, n_evento, dir_salida):
 
 def main():
     scope = conectar_y_armar()
+    cachear_preambulo(scope)
+    print(f"Ventana del oscilo: {_pre_cache['n_pts']} pts × "
+          f"{_pre_cache['xinc']*1e6:.2f} µs = "
+          f"{_pre_cache['xinc']*_pre_cache['n_pts']*1000:.1f} ms")
 
     # --- Figura ---
     plt.ion()
@@ -223,7 +270,7 @@ def main():
     linea_cruda, = ax.plot([], [], lw=0.7, color="#666", alpha=0.5, label=etq_cruda)
     linea_filt,  = ax.plot([], [], lw=1.0, color="#FFD700", label="Filtrada")
     ax.set_xlabel("Tiempo (ms)")
-    ax.set_ylabel("Voltaje (V)")
+    ax.set_ylabel("Voltaje (mV)")
     ax.set_title("Esperando primer impacto...")
     ax.grid(True, alpha=0.3)
     ax.set_facecolor("#101010")
@@ -242,9 +289,10 @@ def main():
 
     n_eventos = 0
     t_inicio = time.time()
+    tiempos_ciclo = []  # estadísticas de tiempo de ciclo
 
     if MODO_DETECCION == "HARDWARE":
-        # ---------- MODO HARDWARE (original) ----------
+        # ---------- MODO HARDWARE (con optimizaciones) ----------
         armar_single(scope)
         print(f"\n{'='*55}")
         print(f"Cazador armado (HARDWARE). Umbral: ±{TRIG_LEVEL_V*1000:.0f} mV")
@@ -256,7 +304,16 @@ def main():
                 estado = estado_trigger(scope)
 
                 if estado in ("STOP", "TD"):
+                    t_evt_inicio = time.perf_counter()
+
+                    # 1. Leer traza (rápido, sin releer preámbulo)
                     t, v_cruda, fs = leer_waveform(scope)
+
+                    # 2. REARMAR INMEDIATAMENTE — el oscilo vuelve a vigilar
+                    #    mientras nosotros procesamos, pintamos y guardamos.
+                    armar_single(scope)
+
+                    # 3. Procesar
                     v_filt = aplicar_filtro(v_cruda, fs) if APLICAR_FILTRO else v_cruda
 
                     n_eventos += 1
@@ -264,22 +321,30 @@ def main():
                     vpp_filt = float(v_filt.max() - v_filt.min())
                     pico = float(np.abs(v_filt).max())
 
+                    # 4. Pintar
                     _actualizar_grafico(fig, ax, linea_cruda, linea_filt, texto,
                                         t, v_cruda, v_filt, n_eventos, t_evento,
                                         vpp_filt, pico, fs)
 
+                    # 5. Guardar
                     if GUARDAR_EVENTOS:
                         nombre = guardar_evento(t, v_cruda, v_filt, n_eventos, DIR_SALIDA)
-                        print(f"  evento #{n_eventos} → {nombre} "
-                              f"(Vpp={vpp_filt*1000:.1f} mV, pico={pico*1000:.1f} mV)")
                     else:
-                        print(f"  evento #{n_eventos} | "
-                              f"Vpp={vpp_filt*1000:.1f} mV, pico={pico*1000:.1f} mV")
+                        nombre = "(no guardado)"
 
-                    armar_single(scope)
+                    t_evt_total = (time.perf_counter() - t_evt_inicio) * 1000
+                    tiempos_ciclo.append(t_evt_total)
+
+                    sufijo_ciclo = f" | ciclo={t_evt_total:.0f}ms" if MOSTRAR_TIEMPO_CICLO else ""
+                    print(f"  evento #{n_eventos} | "
+                          f"Vpp={vpp_filt*1000:6.1f} mV | "
+                          f"pico={pico*1000:6.1f} mV"
+                          f"{sufijo_ciclo} | {nombre}")
                 else:
+                    # WAIT/RUN/AUTO → todavía no hay evento
                     fig.canvas.flush_events()
-                    time.sleep(INTERVALO_POLLING_S)
+                    if INTERVALO_POLLING_S > 0:
+                        time.sleep(INTERVALO_POLLING_S)
 
         except KeyboardInterrupt:
             print("\nInterrumpido por el usuario.")
@@ -352,6 +417,8 @@ def main():
                 ahora = time.time()
 
                 if metrica_actual > umbral and (ahora - ultimo_evento_t) > COOLDOWN_S:
+                    t_evt_inicio = time.perf_counter()
+
                     # ¡Evento detectado!
                     ultimo_evento_t = ahora
                     n_eventos += 1
@@ -368,11 +435,17 @@ def main():
 
                     if GUARDAR_EVENTOS:
                         nombre = guardar_evento(t, v_cruda, v_filt, n_eventos, DIR_SALIDA)
-                        print(f"  evento #{n_eventos} → {nombre} "
-                              f"(Vpp={vpp_filt*1000:.1f} mV, {etq}={metrica_actual*1000:.3f} mV)")
                     else:
-                        print(f"  evento #{n_eventos} | "
-                              f"Vpp={vpp_filt*1000:.1f} mV, {etq}={metrica_actual*1000:.3f} mV")
+                        nombre = "(no guardado)"
+
+                    t_evt_total = (time.perf_counter() - t_evt_inicio) * 1000
+                    tiempos_ciclo.append(t_evt_total)
+
+                    sufijo_ciclo = f" | proc={t_evt_total:.0f}ms" if MOSTRAR_TIEMPO_CICLO else ""
+                    print(f"  evento #{n_eventos} | "
+                          f"Vpp={vpp_filt*1000:6.1f} mV | "
+                          f"{etq}={metrica_actual*1000:.3f} mV"
+                          f"{sufijo_ciclo} | {nombre}")
                     n_frames_sin_evento = 0
                 else:
                     # Sin evento → adaptar línea base lentamente
@@ -399,7 +472,15 @@ def main():
         pass
     scope.close()
     plt.ioff()
-    print(f"\nTotal eventos capturados: {n_eventos}")
+
+    print(f"\n{'='*55}")
+    print(f"Total eventos capturados: {n_eventos}")
+    if tiempos_ciclo and MOSTRAR_TIEMPO_CICLO:
+        arr = np.array(tiempos_ciclo)
+        print(f"Tiempo de ciclo (ms): "
+              f"media={arr.mean():.0f}, mediana={np.median(arr):.0f}, "
+              f"min={arr.min():.0f}, max={arr.max():.0f}")
+    print(f"{'='*55}")
     print("Conexión cerrada.")
 
 
@@ -408,8 +489,8 @@ def _actualizar_grafico(fig, ax, linea_cruda, linea_filt, texto,
                         vpp_filt, pico, fs, extra=""):
     """Actualiza la gráfica con el último evento."""
     t_ms = t * 1e3
-    linea_cruda.set_data(t_ms, v_cruda)
-    linea_filt.set_data(t_ms, v_filt)
+    linea_cruda.set_data(t_ms, v_cruda * 1e3)
+    linea_filt.set_data(t_ms, v_filt * 1e3)
     ax.relim()
     ax.autoscale_view()
     ax.set_title(f"Evento #{n_eventos} @ t={t_evento:.2f}s | "
