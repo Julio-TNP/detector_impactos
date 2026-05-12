@@ -36,6 +36,7 @@ from scipy import signal
 # ------------------------- CONFIGURACIÓN -------------------------
 VISA_ADDR   = "USB0::0x1AB1::0x0515::MS5A260300180::INSTR"
 CANAL       = "CHAN1"
+CANAL2      = "CHAN2"
 TIMEOUT_MS  = 10000
 
 # --- Modo de detección ---
@@ -51,7 +52,7 @@ TRIG_COUPLING   = "LFR"      # DC, AC, LFR, HFR  → LFR rechaza < 50-75 kHz/baj
 
 # --- Detección software (solo modo SOFTWARE) ---
 N_BASELINE          = 10     # nº de tramas iniciales para calcular línea base
-UMBRAL_SIGMA        = 6.0   # un cambio > N sigmas sobre el ruido base = evento
+UMBRAL_SIGMA        = 6.0    # un cambio > N sigmas sobre el ruido base = evento
 COOLDOWN_S          = 0.5    # tiempo mínimo entre eventos (evita re-detecciones)
 ADAPTACION_BASELINE = 0.02   # tasa de adaptación lenta de la línea base (0=fija, 1=instantánea)
 
@@ -67,9 +68,7 @@ METRICA_DETECCION       = "PICO"         # "RMS" | "PICO"  –  pico es mucho m�
 # --- Filtrado software (para visualización limpia) ---
 APLICAR_FILTRO    = True
 F_CORTE_PASO_ALTO = 200
-F_CORTE_PASO_BAJO = 1500    # Hz — elimina ruido de alta frecuencia por encima de la señal útil
 ORDEN_PASO_ALTO   = 4
-ORDEN_PASO_BAJO   = 4
 NOTCH_FRECS_HZ    = (50, 100, 150, 200)
 NOTCH_Q           = 30
 
@@ -87,7 +86,7 @@ MOSTRAR_TIEMPO_CICLO = True  # imprime ms de cada ciclo en consola
 
 
 # Caché de filtros
-_filtros_cache = {"fs": None, "sos_hp": None, "sos_lp": None, "iir_notches": []}
+_filtros_cache = {"fs": None, "sos_hp": None, "iir_notches": []}
 
 # Caché del preámbulo del waveform.
 # Solo se relee si cambia el número de puntos (= base de tiempo o memoria modificada).
@@ -123,32 +122,24 @@ def diseñar_filtros(fs):
                                btype="highpass", fs=fs, output="sos")
     else:
         sos_hp = None
-    if F_CORTE_PASO_BAJO < nyquist * 0.95:
-        sos_lp = signal.butter(ORDEN_PASO_BAJO, F_CORTE_PASO_BAJO,
-                               btype="lowpass", fs=fs, output="sos")
-    else:
-        sos_lp = None
     iir_notches = []
     for f0 in NOTCH_FRECS_HZ:
         if f0 < nyquist * 0.95:
             b, a = signal.iirnotch(f0, Q=NOTCH_Q, fs=fs)
             iir_notches.append((b, a))
-    _filtros_cache.update({"fs": fs, "sos_hp": sos_hp, "sos_lp": sos_lp, "iir_notches": iir_notches})
+    _filtros_cache.update({"fs": fs, "sos_hp": sos_hp, "iir_notches": iir_notches})
     print(f"  [filtros] fs={fs/1e3:.1f} kSa/s, "
           f"HPF={'sí' if sos_hp is not None else 'no'}, "
-          f"LPF={'sí' if sos_lp is not None else 'no'}, "
           f"notches={len(iir_notches)}")
 
 
 def aplicar_filtro(voltaje, fs):
     diseñar_filtros(fs)
-    if len(voltaje) < 3 * max(ORDEN_PASO_ALTO, ORDEN_PASO_BAJO) * 2:
+    if len(voltaje) < 3 * ORDEN_PASO_ALTO * 2:
         return voltaje
     v = voltaje.astype(np.float64)
     if _filtros_cache["sos_hp"] is not None:
         v = signal.sosfiltfilt(_filtros_cache["sos_hp"], v)
-    if _filtros_cache["sos_lp"] is not None:
-        v = signal.sosfiltfilt(_filtros_cache["sos_lp"], v)
     for b, a in _filtros_cache["iir_notches"]:
         v = signal.filtfilt(b, a, v)
     return v.astype(np.float32)
@@ -240,6 +231,25 @@ def leer_waveform(scope):
     return tiempo, voltaje, fs
 
 
+def leer_canal(scope, canal):
+    """Lee la waveform de un canal concreto (para/reanuda el oscilo para evitar timeout)."""
+    scope.write(":STOP")
+    scope.write(f":WAV:SOUR {canal}")
+    pre = scope.query(":WAV:PRE?").strip().split(",")
+    yinc  = float(pre[7])
+    yorig = float(pre[8])
+    yref  = float(pre[9])
+    raw = scope.query_binary_values(":WAV:DATA?", datatype="B", container=np.array)
+    voltaje = (raw.astype(np.float32) - yref - yorig) * yinc
+    tiempo = np.arange(len(voltaje), dtype=np.float32) * _pre_cache["xinc"] \
+             + _pre_cache["xorig"]
+    fs = 1.0 / _pre_cache["xinc"]
+    # Restaurar fuente al canal principal y reanudar
+    scope.write(f":WAV:SOUR {CANAL}")
+    scope.write(":RUN")
+    return tiempo, voltaje, fs
+
+
 def guardar_evento(t, v_cruda, v_filt, n_evento, dir_salida):
     """Guarda el evento como CSV en el directorio."""
     Path(dir_salida).mkdir(exist_ok=True)
@@ -263,18 +273,19 @@ def main():
 
     # --- Figura ---
     plt.ion()
-    fig, ax = plt.subplots(figsize=(10, 5))
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
     fig.canvas.manager.set_window_title("Cazador de impactos - Rigol MSO5204")
+    fig.subplots_adjust(hspace=0.25)
 
     etq_cruda = "Sin interf." if SUSTRAER_INTERFERENCIA else "Cruda"
+
+    # --- CH1 (arriba) ---
     linea_cruda, = ax.plot([], [], lw=0.7, color="#666", alpha=0.5, label=etq_cruda)
     linea_filt,  = ax.plot([], [], lw=1.0, color="#FFD700", label="Filtrada")
-    ax.set_xlabel("Tiempo (ms)")
     ax.set_ylabel("Voltaje (mV)")
     ax.set_title("Esperando primer impacto...")
     ax.grid(True, alpha=0.3)
     ax.set_facecolor("#101010")
-    fig.patch.set_facecolor("#1a1a1a")
     for sp in ax.spines.values(): sp.set_color("#888")
     ax.tick_params(colors="#ccc")
     ax.xaxis.label.set_color("#ccc")
@@ -282,6 +293,24 @@ def main():
     ax.title.set_color("#fff")
     ax.legend(loc="upper right", facecolor="#222", edgecolor="#666",
               labelcolor="#ccc")
+
+    # --- CH2 (abajo) ---
+    linea_cruda2, = ax2.plot([], [], lw=0.7, color="#666", alpha=0.5, label=etq_cruda)
+    linea_filt2,  = ax2.plot([], [], lw=1.0, color="#00BFFF", label="Filtrada CH2")
+    ax2.set_xlabel("Tiempo (ms)")
+    ax2.set_ylabel("Voltaje (mV)")
+    ax2.set_title(f"{CANAL2}", color="#fff")
+    ax2.grid(True, alpha=0.3)
+    ax2.set_facecolor("#101010")
+    for sp in ax2.spines.values(): sp.set_color("#888")
+    ax2.tick_params(colors="#ccc")
+    ax2.xaxis.label.set_color("#ccc")
+    ax2.yaxis.label.set_color("#ccc")
+    ax2.title.set_color("#fff")
+    ax2.legend(loc="upper right", facecolor="#222", edgecolor="#666",
+               labelcolor="#ccc")
+
+    fig.patch.set_facecolor("#1a1a1a")
 
     texto = ax.text(0.02, 0.95, "", transform=ax.transAxes,
                     fontfamily="monospace", fontsize=10,
@@ -306,15 +335,21 @@ def main():
                 if estado in ("STOP", "TD"):
                     t_evt_inicio = time.perf_counter()
 
-                    # 1. Leer traza (rápido, sin releer preámbulo)
+                    # 1. Leer traza CH1 (rápido, sin releer preámbulo)
                     t, v_cruda, fs = leer_waveform(scope)
+
+                    # 1b. Leer traza CH2
+                    _, v_cruda2, _ = leer_canal(scope, CANAL2)
 
                     # 2. REARMAR INMEDIATAMENTE — el oscilo vuelve a vigilar
                     #    mientras nosotros procesamos, pintamos y guardamos.
                     armar_single(scope)
 
-                    # 3. Procesar
+                    # 3. Procesar CH1
                     v_filt = aplicar_filtro(v_cruda, fs) if APLICAR_FILTRO else v_cruda
+                    # 3b. Procesar CH2
+                    v_limpio2 = sustraer_interferencia(v_cruda2, t) if SUSTRAER_INTERFERENCIA else v_cruda2
+                    v_filt2 = aplicar_filtro(v_limpio2, fs) if APLICAR_FILTRO else v_limpio2
 
                     n_eventos += 1
                     t_evento = time.time() - t_inicio
@@ -322,8 +357,12 @@ def main():
                     pico = float(np.abs(v_filt).max())
 
                     # 4. Pintar
-                    _actualizar_grafico(fig, ax, linea_cruda, linea_filt, texto,
-                                        t, v_cruda, v_filt, n_eventos, t_evento,
+                    _actualizar_grafico(fig, ax, ax2,
+                                        linea_cruda, linea_filt,
+                                        linea_cruda2, linea_filt2, texto,
+                                        t, v_cruda, v_filt,
+                                        v_limpio2, v_filt2,
+                                        n_eventos, t_evento,
                                         vpp_filt, pico, fs)
 
                     # 5. Guardar
@@ -393,6 +432,7 @@ def main():
 
         ultimo_evento_t = 0
         n_frames_sin_evento = 0
+        armado = True   # False tras detectar evento, hasta que la métrica baje del umbral
 
         try:
             while plt.fignum_exists(fig.number):
@@ -416,10 +456,19 @@ def main():
 
                 ahora = time.time()
 
-                if metrica_actual > umbral and (ahora - ultimo_evento_t) > COOLDOWN_S:
+                # Re-armar cuando la señal vuelve por debajo del umbral
+                if not armado and metrica_actual < umbral:
+                    armado = True
+
+                if armado and metrica_actual > umbral and (ahora - ultimo_evento_t) > COOLDOWN_S:
                     t_evt_inicio = time.perf_counter()
 
-                    # ¡Evento detectado!
+                    # ¡Evento detectado! Leer CH2
+                    _, v_cruda2, _ = leer_canal(scope, CANAL2)
+                    v_limpio2 = sustraer_interferencia(v_cruda2, t) if SUSTRAER_INTERFERENCIA else v_cruda2
+                    v_filt2 = aplicar_filtro(v_limpio2, fs) if APLICAR_FILTRO else v_limpio2
+
+                    armado = False  # no re-detectar hasta que la señal baje
                     ultimo_evento_t = ahora
                     n_eventos += 1
                     t_evento = ahora - t_inicio
@@ -427,8 +476,12 @@ def main():
                     pico = float(np.abs(v_filt).max())
 
                     # Graficar: cruda=señal sin interferencia, filt=residuo filtrado
-                    _actualizar_grafico(fig, ax, linea_cruda, linea_filt, texto,
-                                        t, v_limpio, v_filt, n_eventos, t_evento,
+                    _actualizar_grafico(fig, ax, ax2,
+                                        linea_cruda, linea_filt,
+                                        linea_cruda2, linea_filt2, texto,
+                                        t, v_limpio, v_filt,
+                                        v_limpio2, v_filt2,
+                                        n_eventos, t_evento,
                                         vpp_filt, pico, fs,
                                         extra=f"{etq:12s}: {metrica_actual*1000:7.3f} mV\n"
                                               f"Umbral      : {umbral*1000:7.3f} mV")
@@ -484,17 +537,31 @@ def main():
     print("Conexión cerrada.")
 
 
-def _actualizar_grafico(fig, ax, linea_cruda, linea_filt, texto,
-                        t, v_cruda, v_filt, n_eventos, t_evento,
+def _actualizar_grafico(fig, ax, ax2,
+                        linea_cruda, linea_filt,
+                        linea_cruda2, linea_filt2, texto,
+                        t, v_cruda, v_filt,
+                        v_cruda2, v_filt2,
+                        n_eventos, t_evento,
                         vpp_filt, pico, fs, extra=""):
-    """Actualiza la gráfica con el último evento."""
+    """Actualiza la gráfica con el último evento (CH1 + CH2)."""
     t_ms = t * 1e3
+
+    # CH1
     linea_cruda.set_data(t_ms, v_cruda * 1e3)
     linea_filt.set_data(t_ms, v_filt * 1e3)
     ax.relim()
     ax.autoscale_view()
     ax.set_title(f"Evento #{n_eventos} @ t={t_evento:.2f}s | "
-                 f"Vpp filt = {vpp_filt*1000:.1f} mV")
+                 f"{CANAL} — Vpp filt = {vpp_filt*1000:.1f} mV")
+
+    # CH2
+    n2 = min(len(t_ms), len(v_cruda2), len(v_filt2))
+    linea_cruda2.set_data(t_ms[:n2], v_cruda2[:n2] * 1e3)
+    linea_filt2.set_data(t_ms[:n2], v_filt2[:n2] * 1e3)
+    ax2.relim()
+    ax2.autoscale_view()
+    ax2.set_title(f"{CANAL2}", color="#fff")
 
     info = (f"Eventos     : {n_eventos}\n"
             f"Último Vpp  : {vpp_filt*1000:7.1f} mV\n"
